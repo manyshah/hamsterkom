@@ -1,0 +1,242 @@
+name: Build Hamster APK From ZIP
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: ''
+
+      - name: Install required Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager \
+            "platform-tools" \
+            "platforms;android-36" \
+            "build-tools;36.0.0"
+
+      - name: Set up Gradle 9.5.0
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '9.5.0'
+
+      - name: Find ZIP automatically
+        id: zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          root = Path(os.environ['GITHUB_WORKSPACE'])
+          zips = []
+
+          for path in root.rglob('*'):
+              if not path.is_file() or path.suffix.lower() != '.zip':
+                  continue
+
+              rel = path.relative_to(root)
+
+              if '.git' in rel.parts or '.github' in rel.parts:
+                  continue
+
+              zips.append(path)
+
+          if not zips:
+              raise SystemExit(
+                  'ERROR: No ZIP file was found in the repository.'
+              )
+
+          # اسم فایل مهم نیست.
+          # اگر چند ZIP وجود داشته باشد بزرگ‌ترین فایل انتخاب می‌شود.
+          selected = max(
+              zips,
+              key=lambda p: p.stat().st_size
+          )
+
+          print(
+              f'Selected ZIP: '
+              f'{selected.name} '
+              f'({selected.stat().st_size} bytes)'
+          )
+
+          with open(
+              os.environ['GITHUB_OUTPUT'],
+              'a',
+              encoding='utf-8'
+          ) as f:
+              f.write(f'path={selected}\n')
+          PY
+
+      - name: Extract ZIP inside runner
+        id: project
+        shell: bash
+        env:
+          ZIP_PATH: ${{ steps.zip.outputs.path }}
+        run: |
+          set -euo pipefail
+
+          DEST="$RUNNER_TEMP/hamster-source"
+
+          rm -rf "$DEST"
+          mkdir -p "$DEST"
+
+          unzip -q "$ZIP_PATH" -d "$DEST"
+
+          PROJECT_ROOT="$(
+            python3 - "$DEST" <<'PY'
+          import sys
+          from pathlib import Path
+
+          base = Path(sys.argv[1])
+
+          candidates = []
+
+          for name in (
+              'settings.gradle',
+              'settings.gradle.kts'
+          ):
+              candidates.extend(
+                  base.rglob(name)
+              )
+
+          if not candidates:
+              raise SystemExit(
+                  'ERROR: Android/Gradle project root '
+                  'was not found inside ZIP.'
+              )
+
+          settings = min(
+              candidates,
+              key=lambda p: len(
+                  p.relative_to(base).parts
+              )
+          )
+
+          print(settings.parent)
+          PY
+          )"
+
+          echo "Project root: $PROJECT_ROOT"
+
+          echo \
+            "root=$PROJECT_ROOT" \
+            >> "$GITHUB_OUTPUT"
+
+      - name: Verify bundled signing key
+        shell: bash
+        env:
+          PROJECT_ROOT: ${{ steps.project.outputs.root }}
+        run: |
+          set -euo pipefail
+
+          KEYSTORE="$PROJECT_ROOT/signing/hamster-release.jks"
+
+          test -f "$KEYSTORE"
+
+          keytool \
+            -list \
+            -v \
+            -keystore "$KEYSTORE" \
+            -storepass 1234 \
+            -alias hellosc \
+            > "$RUNNER_TEMP/hamster-key.txt"
+
+          grep -Fq \
+            "07:16:FD:B6:8E:AB:EA:A3:56:37:DC:FC:46:8B:0C:EC:29:76:A8:9B:EC:65:D8:92:04:32:D2:06:41:4F:DE:53" \
+            "$RUNNER_TEMP/hamster-key.txt"
+
+          echo "Signing certificate verified."
+
+      - name: Build signed release APK
+        shell: bash
+        env:
+          PROJECT_ROOT: ${{ steps.project.outputs.root }}
+        run: |
+          set -euo pipefail
+
+          cd "$PROJECT_ROOT"
+
+          gradle \
+            --no-daemon \
+            --stacktrace \
+            clean \
+            :app:assembleRelease
+
+      - name: Locate and verify APK
+        id: apk
+        shell: bash
+        env:
+          PROJECT_ROOT: ${{ steps.project.outputs.root }}
+        run: |
+          set -euo pipefail
+
+          APK="$PROJECT_ROOT/app/build/outputs/apk/release/app-release.apk"
+
+          test -f "$APK"
+
+          chmod +x \
+            "$PROJECT_ROOT/scripts/verify-apk.sh"
+
+          "$PROJECT_ROOT/scripts/verify-apk.sh" \
+            "$APK"
+
+          echo \
+            "path=$APK" \
+            >> "$GITHUB_OUTPUT"
+
+      - name: Prepare final output
+        shell: bash
+        env:
+          APK_PATH: ${{ steps.apk.outputs.path }}
+        run: |
+          set -euo pipefail
+
+          mkdir -p \
+            "$GITHUB_WORKSPACE/dist"
+
+          cp \
+            "$APK_PATH" \
+            "$GITHUB_WORKSPACE/dist/Hamster_Update_v3.0.1_vc8.apk"
+
+          cd "$GITHUB_WORKSPACE/dist"
+
+          sha256sum \
+            Hamster_Update_v3.0.1_vc8.apk \
+            > SHA256SUMS.txt
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: Hamster-Update-v3.0.1-vc8
+          path: |
+            dist/Hamster_Update_v3.0.1_vc8.apk
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 14
